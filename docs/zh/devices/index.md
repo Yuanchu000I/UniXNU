@@ -187,6 +187,8 @@
 | [Microsoft Surface Duo 2](/zh/devices/models/zeta) | zeta | SM8350 | 1 |
 | [Xiaomi MIX Fold 2 \(zizhan, SM8475\): UniXNU bring-up derived from Pong](/zh/devices/models/zizhan) | zizhan | SM8475 | 1 |
 | [Redmi K80](/zh/devices/models/zorn) | zorn | SM8650 | 1 |
+| [Gree G0345D](/zh/devices/models/g0345d) | g0345d | msm8996 | 1 |
+
 
 ## 维护设备记录 {#adding-a-device}
 
