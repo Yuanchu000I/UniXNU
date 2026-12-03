@@ -67,6 +67,12 @@ See the [device template](/porting/device-repository) and [SoC support](/porting
 | `unixnu,cluster-type` | `"E"` or `"P"` on a CPU node | `cluster-type`, the character as a little-endian u32 |
 | `status` | `okay`, `ok`, or disabled state | Selects enabled nodes |
 
+The converter preserves `phandle` and also emits `AAPL,phandle` with the same
+little-endian u32 value. XNU's `AddPHandle` registers interrupt providers using
+`AAPL,phandle`; a plain `phandle` cannot resolve an `interrupt-parent` there.
+Verify the emitted controller alias matches every interrupt reference before
+device testing. This conversion does not change the interrupt specifier cells.
+
 Every translated bus declares `ranges`. An empty `ranges` gives an identity
 mapping. Each register range must have one matching translation. Referenced
 providers require unique nonzero phandles and their argument-cell counts.

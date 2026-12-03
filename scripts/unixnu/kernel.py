@@ -3,6 +3,7 @@ import os
 import hashlib
 import json
 import platform
+import re
 import shlex
 import shutil
 import struct
@@ -14,6 +15,17 @@ from .config import load_toml
 from .util import Error, expand, log, run, sha256_file, tool
 
 
+def _machine_config(ctx):
+    """Return the board's XNU machine name, refusing silent BCM fallback for schema v2."""
+    kernel = ctx.board.get('kernel', {})
+    if getattr(ctx, 'schema_version', 1) == 2 and 'machine_config' not in kernel:
+        raise Error('[kernel] machine_config is required for schema_version=2')
+    machine = kernel.get('machine_config', 'BCM2837')
+    if not isinstance(machine, str) or not re.fullmatch(r'[A-Z][A-Z0-9]*', machine):
+        raise Error('[kernel] machine_config must be an uppercase XNU machine name')
+    return machine
+
+
 def xnu_env(ctx):
     """CONFIG_XNU_* of the defconfig become XNU_* variables of the legacy kernel build script."""
     env = {}
@@ -23,7 +35,18 @@ def xnu_env(ctx):
         if isinstance(value, str):
             value = value.replace('{tree}', str(ctx.tree))
         env[key] = '1' if value is True else '0' if value is False else str(value)
+    machine = _machine_config(ctx)
+    env['UNIXNU_XNU_MACHINE_CONFIG'] = machine
+    if getattr(ctx, 'schema_version', 1) == 2:
+        env['UNIXNU_XNU_REQUIRE_MACHINE_CONFIG'] = '1'
+    env['UNIXNU_XNU_OBJECT_DIR'] = str((ctx.tree / 'build/xnu/ios-obj' / f'DEVELOPMENT_ARM64_{machine}').resolve())
     return env
+
+
+def xnu_object_dir(ctx):
+    """Object root selected by the device's explicit XNU machine configuration."""
+    machine = _machine_config(ctx)
+    return ctx.tree / 'build/xnu/ios-obj' / f'DEVELOPMENT_ARM64_{machine}'
 
 
 def version_env(modules, ctx=None):
@@ -82,15 +105,50 @@ def toolchain_path(path=None):
     return os.pathsep.join(extra + [path if path is not None else os.environ.get('PATH', '')])
 
 
+def linux_target(ctx):
+    """Validate explicit Linux SDK/triple metadata; retain the legacy iOS 17 default."""
+    spec = ctx.board.get('kernel', {}).get('linux', {})
+    if not isinstance(spec, dict):
+        raise Error('[kernel.linux] must be a table')
+    if not spec:
+        return '17.0', 'arm64-apple-ios17.0'
+    if set(spec) != {'sdk_version', 'triple'}:
+        raise Error('[kernel.linux] requires exactly sdk_version and triple')
+
+    def version(value, label):
+        if not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]*\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?', value):
+            raise Error(f'{label} must be a numeric major.minor[.patch] string')
+        parts = tuple(int(part) for part in value.split('.'))
+        return parts + (0,) * (3 - len(parts))
+
+    sdk, triple = spec['sdk_version'], spec['triple']
+    sdk_version = version(sdk, '[kernel.linux] sdk_version')
+    match = re.fullmatch(r'(arm64|arm64e)-apple-ios(.+)', triple) if isinstance(triple, str) else None
+    if not match:
+        raise Error('[kernel.linux] triple must use arm64 or arm64e with -apple-ios<version>')
+    architecture, deployment = match.groups()
+    deployment_version = version(deployment, '[kernel.linux] triple deployment')
+    profile = ctx.board.get('os', {})
+    if architecture != profile.get('arch', 'arm64'):
+        raise Error('[kernel.linux] triple architecture must match [os] arch')
+    if deployment_version != version(profile.get('ios_version', '17.0'), '[os] ios_version'):
+        raise Error('[kernel.linux] triple deployment must match [os] ios_version')
+    if sdk_version < deployment_version:
+        raise Error('[kernel.linux] sdk_version must not be older than its deployment target')
+    return sdk, triple
+
+
 def linux_env(ctx):
     """Environment of the kernel step on a Linux host, with the toolchain of scripts/linux/setup-toolchain.py.
 
-    The xcrun shim answers every --sdk query with the fakeroot this build makes. The target is plain arm64 for
-    iOS 17, so the clang wrapper adds only the flag that keeps C++ static destructors in __mod_term_func.
+    The xcrun shim answers every --sdk query with the fakeroot this build makes. Explicit [kernel.linux]
+    metadata selects its SDK version and Darwin triple; absent metadata retains plain arm64 / iOS 17.
+    The clang wrapper keeps C++ static destructors in __mod_term_func.
     CCC_OVERRIDE_OPTIONS (read by the clang driver itself, so also by the archive builders that replay xnu's
     compile records) turns off two warnings that upstream clang has and Apple clang does not; the builders compile
     with -Werror.
     """
+    sdk_version, triple = linux_target(ctx)
     toolchain = Path(os.environ.get('UNIXNU_TOOLCHAIN', '/opt/unixnu-linux'))
     clt, xctoolchain = toolchain / 'CommandLineTools/usr', toolchain / 'XcodeDefault.xctoolchain/usr'
     # G0245D: an unprivileged install keeps the xcrun/plutil/codesign shims in
@@ -106,11 +164,11 @@ def linux_env(ctx):
     return {'PATH': os.pathsep.join([str(clt / 'bin'), str(toolchain / 'bin'), os.environ.get('PATH', '')]),
             'LC_ALL': 'C', 'CLT_PREFIX': str(clt), 'XCTOOLCHAIN_PREFIX': str(xctoolchain),
             'XNU_TOOLCHAIN_BIN': f'{clt / "bin"} {xctoolchain / "bin"}',
-            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '17.0',
+            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': sdk_version,
             'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),
-            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',
+            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': triple,
             'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',
-            'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}
+            'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global +-Wno-unsafe-buffer-usage'}
 
 
 def archive_plan(ctx):
@@ -178,12 +236,81 @@ def build_archives(ctx, env):
             raise Error(f'{key}: {value} not found; supply the archive or its build recipe')
 
 
+BOOTSTRAP_RECIPES = ('osfmk/DEVELOPMENT/startup.o.json',
+                     'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
+                     'bsd/DEVELOPMENT/vfs_conf.o.json',
+                     'osfmk/DEVELOPMENT/prng_random.o.json')
+
+
+def bootstrap_input_errors(ctx):
+    """Check actual non-LTO XNU link inputs and the recipes replayed by archive builders."""
+    root = xnu_object_dir(ctx)
+    errors = []
+
+    def nonempty(path):
+        return path.is_file() and path.stat().st_size > 0
+
+    filelist = root / 'link.filelist'
+    if not nonempty(filelist):
+        errors.append('missing or empty link.filelist')
+    else:
+        objects = [line.strip() for line in filelist.read_text().splitlines() if line.strip()]
+        if not objects:
+            errors.append('link.filelist has no objects')
+        for entry in objects:
+            path = Path(entry)
+            if not path.is_absolute():
+                path = root / path
+            if not nonempty(path):
+                errors.append(f'link.filelist object missing or empty: {entry}')
+
+    # MakeInc.kernel's BUILD_LTO=0 link adds these outside link.filelist.
+    for name in ('version.o', 'lastkerneldataconst.o', 'lastkernelconstructor.o', 'nonlto.o'):
+        if not nonempty(root / name):
+            errors.append(f'missing or empty {name}')
+
+    # C/C++ driver, MockFS and pthread builders replay these actual compiler records.
+    for relative in BOOTSTRAP_RECIPES:
+        recipe = root / relative
+        try:
+            record = json.loads(recipe.read_text().strip().rstrip(','))
+            arguments = record['arguments']
+            directory, source, output = (record[key] for key in ('directory', 'file', 'output'))
+            if (not all(isinstance(value, str) and value for value in (directory, source, output)) or
+                    not isinstance(arguments, list) or not arguments or
+                    not all(isinstance(value, str) for value in arguments) or
+                    '-c' not in arguments or source not in arguments or
+                    '-o' not in arguments or arguments[arguments.index('-o') + 1] != output):
+                raise ValueError('incomplete compiler record')
+            directory = Path(directory)
+            source = Path(source) if Path(source).is_absolute() else directory / source
+            output = Path(output) if Path(output).is_absolute() else directory / output
+            if (not directory.is_absolute() or not directory.is_dir() or not source.is_file() or
+                    output.resolve() != recipe.with_suffix('').resolve() or not nonempty(output)):
+                raise ValueError('compiler record lacks its source or generated object')
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+            errors.append(f'invalid or incomplete {relative}: {error}')
+    return errors
+
+
+def invalidate_incomplete_bootstrap_objects(ctx, errors):
+    """Force a fresh compile when a prior object has no usable replay record."""
+    root = xnu_object_dir(ctx)
+    for relative in BOOTSTRAP_RECIPES:
+        if any(error.startswith(f'invalid or incomplete {relative}:') for error in errors):
+            output = root / Path(relative).with_suffix('')
+            output.unlink(missing_ok=True)
+
+
 def build(ctx, modules):
     log('kernel: XNU')
     script = ctx.tree / 'scripts/build-xnu-4k-baseline.sh'
     if not script.is_file():
         raise Error(f'{script} missing')
     env = dict(os.environ)
+    # The external archive builders replay real XNU compiler records from both
+    # bootstrap and final builds. Keep record generation enabled for every pass.
+    env['BUILD_OBJECT_JSON_RECORDS'] = '1'
     # ar records each member's mtime; without this the archives change on every build and the release reference never hits its cache.
     env['ZERO_AR_DATE'] = '1'
     if platform.system() == 'Linux':
@@ -197,24 +324,39 @@ def build(ctx, modules):
     env.update(xnu_env(ctx))
     env.update(version_env(modules, ctx))
     if ctx.schema_version == 2:
-        env['UNIXNU_PATCH_LIST'] = str(patches.prepare(ctx, modules))
+        env['UNIXNU_PATCH_LIST'] = str(patches.prepare(ctx, modules, env=env))
         generated = ctx.tree / 'build/generated'
         generated.mkdir(parents=True, exist_ok=True)
         env['UNIXNU_GENERATED_DIR'] = str(generated)
     env['JOBS'] = str(ctx.jobs)
-    record = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
-    if not record.is_file():
-        # The archive builders and the boot progress layer read compile records of the XNU build, which only an earlier
-        # pass leaves behind. A first build from scratch therefore runs one pass without them; XNU_BOOTSTRAP makes it
-        # skip the archive checks and link without the archives, so it stops at the link and only the records are
-        # required of it.
-        log('kernel: bootstrap pass for the compile records')
+    initial_errors = bootstrap_input_errors(ctx)
+    if initial_errors:
+        # Prior objects without records are up to date to make, so force only the
+        # archive seed objects whose native compiler recipes are missing or invalid.
+        invalidate_incomplete_bootstrap_objects(ctx, initial_errors)
+        # Compilation must reach MakeInc.kernel's non-LTO link rule. Its filelist is
+        # written immediately before ld, so an expected unresolved-symbol link failure
+        # may still leave all inputs needed to build the external archives. A lone
+        # successful translation unit does not prove complete bootstrap readiness.
+        log('kernel: bootstrap pass for complete archive inputs')
+        filelist = xnu_object_dir(ctx) / 'link.filelist'
+        # Prevent an earlier link attempt from masking a new source/preparation error.
+        # Keep all generated objects and recipes for the incremental rebuild.
+        filelist.unlink(missing_ok=True)
         subprocess_env = {**env, 'XNU_BOOT_PROGRESS': '0', 'XNU_BOOTSTRAP': '1'}
+        bootstrap_error = None
         try:
             run(['bash', script], cwd=ctx.tree, env=subprocess_env, log_file=ctx.logs / 'kernel-bootstrap.log')
-        except Error:
-            if not record.is_file():
-                raise
+        except Error as error:
+            bootstrap_error = error
+        missing = bootstrap_input_errors(ctx)
+        if missing:
+            detail = '; '.join(missing[:8])
+            if len(missing) > 8:
+                detail += f'; and {len(missing) - 8} more missing/invalid inputs'
+            raise Error(f'kernel bootstrap inputs incomplete: {detail}; see {ctx.logs / "kernel-bootstrap.log"}') from bootstrap_error
+        if bootstrap_error:
+            log('kernel: bootstrap link failed with complete inputs; building external archives')
     # Revalidate the selected source and regenerate headers on every archive build.
     # A pre-existing directory can belong to a different OS profile/revision.
     if (ctx.tree / 'refer/IOStorageFamily').is_dir():
@@ -266,14 +408,26 @@ def check_prelink_regressions(record, policy):
 
 def prelink(ctx):
     """Produce out/<device>/kernel/kernel.macho from the XNU build and the original kernelcache."""
-    spec = ctx.board.get('kernel', {}).get('prelink')
-    if not spec:
-        raise Error('board.toml has no [kernel.prelink]')
-    kernel = ctx.tree / spec['kernel']
+    configuration = ctx.board.get('kernel', {})
+    spec = configuration.get('prelink')
+    skip = getattr(ctx.args, 'skip_prelink', False)
+    if skip and 'native_kernel' in configuration:
+        relative = configuration['native_kernel']
+        if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or '..' in Path(relative).parts:
+            raise Error('[kernel] native_kernel must be a nonempty path relative to the build tree')
+        kernel = (ctx.tree / relative).resolve()
+        if not kernel.is_relative_to(ctx.tree.resolve()):
+            raise Error('[kernel] native_kernel must remain inside the build tree')
+    else:
+        if not spec:
+            raise Error('board.toml has no [kernel.prelink]')
+        if not isinstance(spec.get('kernel'), str) or not spec['kernel']:
+            raise Error('[kernel.prelink] kernel must name the native input')
+        kernel = ctx.tree / spec['kernel']
     if not kernel.is_file():
         raise Error(f'{kernel} not found; run "unixnu build kernel" first')
     output = ctx.work / 'kernel/kernel.macho'
-    if getattr(ctx.args, 'skip_prelink', False):
+    if skip:
         return stage_native(kernel, output)
     log('kernel: prelink')
     cache = ctx.option('kernelcache', 'UNIXNU_KERNELCACHE') or (expand(ctx.tree / spec['kernelcache']) if spec.get('kernelcache') else None)

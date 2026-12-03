@@ -10,6 +10,33 @@ Collect firmware logs, kernel output, diagnostic screenshots and build reports f
 4. Apply one diagnostic change. Rebuild the affected artifact; boot-argument changes require `./unixnu payload` and `./unixnu bootimg`. Repeat the failing operation and record the last confirmed checkpoint.
 5. Save an [evidence bundle](#evidence-bundle) and update the affected [porting record](/porting/records). A useful result identifies the failing stage, input versions and exact error.
 
+When a framebuffer phase is written by shared helpers or asynchronous services,
+record an independent outer checkpoint and the immediate caller alongside it.
+A helper return marker alone does not prove that its caller or an earlier outer
+stage completed. Identify pointer fields by their last explicit writer and use
+the exact image's symbol table; a caller continuation is not an exception PC.
+
+Bracket the operations after the last shared-helper marker before changing runtime
+behavior. Nested checkpoints replace the outer context until the caller writes its
+return marker. Distinguish a call returning from a checked successful return, and
+document success exits that also accept optional-service failures.
+
+An advanced outer checkpoint supersedes a retained helper marker when locating
+the current call interval. For example, a marker before platform UUID generation
+shows that a preceding NVRAM creation call returned even if its helper marker and
+caller pointer remain visible. Audit provider initialization order before its first
+consumer; retain full self-tests and mark both provider and consumer boundaries.
+
+Keep bootstrap progress in dedicated framebuffer fields when matching runs
+asynchronously. Give candidate matching its own phase, result and object-identity
+fields. A phase and its complement can expose some torn writes, but concurrent
+writers may still interleave into a consistent-looking mixed record. Preserve raw
+vtable bits and compare against the exact image; normalize pointer authentication
+only with independent architecture evidence. Matching startup returning true does
+not wait for every driver to start or establish BSD entry. Framebuffer writes can
+change timing, so record the diagnostic overhead and avoid inferring a fault PC
+from a retained caller or vtable.
+
 ## Capture by boot stage
 
 Follow [log capture and automated tests](/porting/log-capture): QR export from
@@ -328,6 +355,12 @@ The diagnostic page is built to be photographed. Use this sequence:
 | Two or more frames | A changing counter shows a live screen |
 
 A camera photo is evidence of what the panel showed. Keep the original file. Transcribe only the rows you need, and keep the photo with the transcription.
+
+### Board-specific framebuffer words
+
+For custom bit-cell probes, match the photographed build marker to the exact packaged kernel before interpreting a phase. Calibrate source rows and cell centers against the complete image: camera tilt and lens distortion can move the two ends of one barcode by several scanlines. Preserve the original photo, sampling coordinates, thresholds and an annotated overlay; a row copied from another photograph is not a calibration.
+
+Give asynchronous subsystems separate retained channels. A later bootstrap phase can overwrite an earlier CPU-controller event when both share one word. Complement agreement checks a value but does not make a multiword snapshot atomic. An absent event does not prove its call never ran; an old caller continuation or object vtable is not an exception PC. Keep wait and hardware behavior intact while adding diagnostics, and verify the probe calls and row offsets in the final packaged binary.
 
 ## QEMU capture
 

@@ -63,6 +63,12 @@ kernelcache 是 `KernelCache` IM4P 的 LZFSE 负载。选出 arm64 切片，并�
 
 `early_security_init` 选择一个原始安全扩展及其可执行段中的地址。预链接对地址应用 slide，并记录给内核的早期安全路径。组件在预链接元数据中必须带 `AppleSecurityExtension = true`。
 
+使用 `--skip-prelink` 构建的纯源码启动验证镜像不包含原始 Image4 或 AMFI 提供者，
+除非另有经过验证的实现提供对应接口。缺少提供者时，在该板级阶段关闭
+`XNU_TRUST_CACHE_RUNTIME`，选择已有的原生启动分支。这不代表已经实现或验证
+正常签名用户态的信任校验。保留信任缓存运行时及其接口、版本检查，待真实依赖
+和初始化顺序验证齐全后恢复该启动路径。源码加密 POST 与函数登记仍需独立满足。
+
 ## kernelcache 固定
 
 板级文件可以固定 kernelcache：

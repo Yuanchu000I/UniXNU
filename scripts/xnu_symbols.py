@@ -1,4 +1,5 @@
 """Symbol names of the XNU kernel of a build tree, for the archives that must not collide with it."""
+import os
 import subprocess
 from pathlib import Path
 
@@ -23,7 +24,10 @@ def kernel_names(root, global_only=True):
     checkpoint = root / 'build/xnu/checkpoints/native-4k-user-abi/kernel.macho'
     if checkpoint.is_file():
         return defined_names([checkpoint], global_only)
-    filelist = root / OBJ / 'link.filelist'
+    object_dir = Path(os.environ.get('UNIXNU_XNU_OBJECT_DIR', OBJ))
+    if not object_dir.is_absolute():
+        object_dir = root / object_dir
+    filelist = object_dir / 'link.filelist'
     if not filelist.is_file():
         raise SystemExit('No XNU symbol names: run a kernel pass first (it writes link.filelist)')
     # A pass whose compile failed leaves its filelist naming objects it did not produce; the next pass rebuilds them and its
@@ -31,7 +35,7 @@ def kernel_names(root, global_only=True):
     objects = [line.strip() for line in filelist.read_text().splitlines() if line.strip()]
     names = defined_names([path for path in objects if Path(path).is_file()], global_only)
     # The link also exports aliases (all-alias.exp: "_real _alias") that no object defines under that name.
-    aliases = root / OBJ / 'all-alias.exp'
+    aliases = object_dir / 'all-alias.exp'
     if aliases.is_file():
         names |= {word for line in aliases.read_text().splitlines() for word in line.split() if word.startswith('_')}
     return names

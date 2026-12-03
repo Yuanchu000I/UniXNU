@@ -1,6 +1,7 @@
 """Ordered XNU patch series and target-local source preparation."""
 import hashlib
 import json
+import os
 import shutil
 
 from .profiles import resolve_path
@@ -30,13 +31,16 @@ def plan(ctx, modules):
     return result
 
 
-def prepare(ctx, modules):
+def prepare(ctx, modules, env=None):
     selected = plan(ctx, modules)
     module = modules.get(('refer', 'xnu'))
     if not module or module.path is None:
         raise Error('XNU source missing; run unixnu fetch')
     revision = git(module.path, 'rev-parse', 'HEAD').strip()
-    signature = {'source': str(module.path), 'commit': revision,
+    environment = os.environ if env is None else env
+    headers = {'driverkit_tag': environment.get('UNIXNU_DRIVERKIT_TAG', 'xnu-10063.121.3'),
+               'trustcache_tag': environment.get('UNIXNU_TRUSTCACHE_TAG', 'xnu-8796.101.5')}
+    signature = {'source': str(module.path), 'commit': revision, 'headers': headers,
                  'patches': [{'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
                              for path in selected]}
     work = ctx.tree / '.cache/xnu-work'
@@ -61,7 +65,9 @@ def prepare(ctx, modules):
                 shutil.rmtree(work)
                 raise Error(f'XNU patch {path}: {error}') from error
         # A fresh clone lacks the public headers newer xnu omits (TrustCache among them); archives compile against it before the kernel build.
-        run(['python3', ctx.tree / 'scripts/prepare-xnu-source.py'], cwd=ctx.tree)
+        # This manifest describes restored files in this work tree, never a previous OS profile.
+        (ctx.tree / '.cache/sources/xnu-restored-headers.json').unlink(missing_ok=True)
+        run(['python3', ctx.tree / 'scripts/prepare-xnu-source.py'], cwd=ctx.tree, env=env)
         stamp.write_text(json.dumps(signature, indent=2) + '\n')
     patch_list = ctx.work / 'xnu-patches.list'
     patch_list.write_text(''.join(str(path) + '\n' for path in selected))

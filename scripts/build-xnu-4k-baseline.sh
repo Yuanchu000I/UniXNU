@@ -15,6 +15,26 @@ AVAILABILITY_TAG=${UNIXNU_AVAILABILITYVERSIONS_TAG:-AvailabilityVersions-141.1}
 # The architecture and OS profiles select the kernel slice and the deployment target.
 XNU_ARCH_STRING=${UNIXNU_XNU_ARCH:-arm64}
 IOS_VERSION=${UNIXNU_IOS_VERSION:-17.0}
+# Bind the XNU machine identity to its own output directory and executable name.
+if [ "${UNIXNU_XNU_REQUIRE_MACHINE_CONFIG:-0}" = 1 ] && [ -z "${UNIXNU_XNU_MACHINE_CONFIG:-}" ]; then
+  echo 'UNIXNU_XNU_MACHINE_CONFIG is required for this build' >&2
+  exit 1
+fi
+XNU_MACHINE_CONFIG=${UNIXNU_XNU_MACHINE_CONFIG:-BCM2837}
+if [[ ! "$XNU_MACHINE_CONFIG" =~ ^[A-Z][A-Z0-9]*$ ]]; then
+  echo "invalid UNIXNU_XNU_MACHINE_CONFIG: $XNU_MACHINE_CONFIG" >&2
+  exit 1
+fi
+XNU_MACHINE_LOWER=$(printf '%s' "$XNU_MACHINE_CONFIG" | tr 'A-Z' 'a-z')
+XNU_OBJECT_CONFIG=DEVELOPMENT_ARM64_${XNU_MACHINE_CONFIG}
+XNU_OBJ_DIR=$ROOT/build/xnu/ios-obj/$XNU_OBJECT_CONFIG
+XNU_KERNEL_BASENAME=mach.development.${XNU_MACHINE_LOWER}
+if [ -n "${UNIXNU_XNU_OBJECT_DIR:-}" ] && [ "$(realpath -m "$UNIXNU_XNU_OBJECT_DIR")" != "$(realpath -m "$XNU_OBJ_DIR")" ]; then
+  echo 'UNIXNU_XNU_OBJECT_DIR does not match the selected XNU machine configuration' >&2
+  exit 1
+fi
+export UNIXNU_XNU_OBJECT_DIR=$XNU_OBJ_DIR
+export UNIXNU_XNU_MACHINE_CONFIG="$XNU_MACHINE_CONFIG" XNU_OBJECT_CONFIG XNU_KERNEL_BASENAME
 # The OS profile names the userspace the kernel serves: ios (default) or macosx. Both build the same
 # iOS-platform kernel with the same memory layout and link address; macosx defines XNU_TARGET_OS_OSX
 # instead of XNU_TARGET_OS_IOS, which gives IOKit classes the padded vtables and aligned containers
@@ -130,9 +150,9 @@ if [ "$BOOT_PROGRESS" = 1 ]; then
 fi
 python3 - "$BOOT_PROGRESS" <<'PY'
 from pathlib import Path
-import hashlib, sys
+import hashlib, os, sys
 mode = sys.argv[1]
-out = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837')
+out = Path('build/xnu/ios-obj') / os.environ['XNU_OBJECT_CONFIG']
 stamp = out / '.boot-progress-mode'
 identity = mode + ':' + (hashlib.sha256(Path('build/boot-progress/libBootProgress.a').read_bytes()).hexdigest() if mode == '1' else 'disabled')
 if not stamp.exists() or stamp.read_text() != identity:
@@ -140,7 +160,7 @@ if not stamp.exists() or stamp.read_text() != identity:
                              ('bsd', ['bsd_init','kern_exec','kern_exit']), ('pexpert', ['pe_kprintf'])]:
         for name in names:
             (out / directory / 'DEVELOPMENT' / (name + '.o')).unlink(missing_ok=True)
-    (out / 'mach.development.bcm2837.unstripped').unlink(missing_ok=True)
+    (out / (os.environ['XNU_KERNEL_BASENAME'] + '.unstripped')).unlink(missing_ok=True)
     out.mkdir(parents=True, exist_ok=True)
     stamp.write_text(identity)
 PY
@@ -176,7 +196,7 @@ for header in Path('refer/libdispatch/os').glob('*.h'):
 PY
 if [ ! -f "$KERNEL_SDKROOT/.xnu-$XNU_VERSION-headers" ]; then
   make -C .cache/xnu-work installhdrs SDKROOT=macosx ARCH_CONFIGS=ARM64 \
-    MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
+    MACHINE_CONFIGS="$XNU_MACHINE_CONFIG" KERNEL_CONFIGS=DEVELOPMENT \
     RC_DARWIN_KERNEL_VERSION="$XNU_DARWIN" RC_ProjectSourceVersion="$XNU_VERSION" \
     MAKEJOBS=-j"${JOBS:-4}" OBJROOT="$ROOT/build/xnu/obj" \
     SYMROOT="$ROOT/build/xnu/sym" DSTROOT="$KERNEL_SDKROOT" \
@@ -213,12 +233,25 @@ if [ "$CRYPTO_BOOTSTRAP_MODE" != source ] && [ "$CRYPTO_BOOTSTRAP_MODE" != preli
   echo 'XNU_CRYPTO_BOOTSTRAP must be source or prelinked' >&2
   exit 1
 fi
-CRYPTO_OBJECT_DIR=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT
+CRYPTO_OBJECT_DIR=$XNU_OBJ_DIR/osfmk/DEVELOPMENT
 if [ -d "$CRYPTO_OBJECT_DIR" ]; then
   if [ "$(cat "$CRYPTO_OBJECT_DIR/.crypto-bootstrap-mode" 2>/dev/null || echo source)" != "$CRYPTO_BOOTSTRAP_MODE" ]; then
     rm -f "$CRYPTO_OBJECT_DIR/prng_random.o"
   fi
   printf '%s\n' "$CRYPTO_BOOTSTRAP_MODE" > "$CRYPTO_OBJECT_DIR/.crypto-bootstrap-mode"
+fi
+SOURCE_CRYPTO_MODE="${XNU_SOURCE_CORECRYPTO14:-0}:$CRYPTO_BOOTSTRAP_MODE"
+SOURCE_CRYPTO_STAMP=$XNU_OBJ_DIR/.source-corecrypto14-mode
+if [ -d "$XNU_OBJ_DIR" ]; then
+  if [ "$(cat "$SOURCE_CRYPTO_STAMP" 2>/dev/null || true)" != "$SOURCE_CRYPTO_MODE" ]; then
+    rm -f "$XNU_OBJ_DIR/osfmk/DEVELOPMENT/prng_random.o" \
+      "$XNU_OBJ_DIR/osfmk/DEVELOPMENT/prng_random.d" \
+      "$XNU_OBJ_DIR/osfmk/DEVELOPMENT/prng_random.o.json" \
+      "$XNU_OBJ_DIR/pexpert/DEVELOPMENT/pe_init.o" \
+      "$XNU_OBJ_DIR/pexpert/DEVELOPMENT/pe_init.d" \
+      "$XNU_OBJ_DIR/pexpert/DEVELOPMENT/pe_init.o.json"
+  fi
+  printf '%s\n' "$SOURCE_CRYPTO_MODE" > "$SOURCE_CRYPTO_STAMP"
 fi
 if [ "$CRYPTO_BOOTSTRAP_MODE" = prelinked ]; then
   # The original component must initialize through real OSKext startup.
@@ -290,7 +323,7 @@ if [ "$MOCKFS_MODE" = 1 ] && { [ "${XNU_ARMCPU:-0}" != 1 ] || [ "${XNU_SOURCE_PT
   echo 'The offline executable-root fixture requires the real CPU/pthread components' >&2
   exit 1
 fi
-MOCKFS_OBJECT_DIR=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT
+MOCKFS_OBJECT_DIR=$XNU_OBJ_DIR/bsd/DEVELOPMENT
 if [ -d "$MOCKFS_OBJECT_DIR" ]; then
   if [ "$(cat "$MOCKFS_OBJECT_DIR/.source-mockfs-mode" 2>/dev/null || echo 0)" != "$MOCKFS_MODE" ]; then
     rm -f "$MOCKFS_OBJECT_DIR/vfs_conf.o"
@@ -394,9 +427,9 @@ if [ "$SHENG_PMGR" = 1 ] && [ "${XNU_SOURCE_CORECRYPTO14:-0}" != 1 ]; then
   echo 'The sheng PMGR instrument requires the original-component kernel configuration' >&2
   exit 1
 fi
-SHENG_PMGR_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.sheng-pmgr-mode
+SHENG_PMGR_STAMP=$XNU_OBJ_DIR/.sheng-pmgr-mode
 if [ "$(cat "$SHENG_PMGR_STAMP" 2>/dev/null || echo 0)" != "$SHENG_PMGR" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o"
+  rm -f "$XNU_OBJ_DIR/bsd/DEVELOPMENT/bsd_init.o"
   printf '%s\n' "$SHENG_PMGR" > "$SHENG_PMGR_STAMP"
 fi
 EXTRA_MAKE_ARGS+=("bsd_init.o_CFLAGS_ADD=-DXNU_SHENG_PMGR=$SHENG_PMGR -DXNU_VERIFIED_ROOT_PROBE=$OWNER_ROOT_PROBE -DXNU_OWNER_ROOT_AUDIT=$OWNER_ROOT_AUDIT -DXNU_OWNER_ROOT_TRUST=$OWNER_ROOT_TRUST -DXNU_ADRENO_FIRMWARE_PROBE=$ADRENO_FIRMWARE_PROBE -DXNU_ADRENO_PM4_PROBE=$ADRENO_PM4_PROBE -DXNU_SMMU4K_PROBE=$SMMU4K_PROBE -DXNU_CONSTANT_UPLOADS_PROBE=$CONSTANT_UPLOADS_PROBE -DXNU_NATIVE_LEGACY_DISPLAY=${XNU_NATIVE_LEGACY_DISPLAY:-0} -DXNU_NATIVE_OFFLINE_GPU=$NATIVE_OFFLINE_GPU")
@@ -411,14 +444,14 @@ if [ "$NATIVE_LEGACY_DISPLAY" != 0 ] && [ "$NATIVE_LEGACY_DISPLAY" != 1 ]; then
   exit 1
 fi
 EXTRA_MAKE_ARGS+=("IOUserClient.cpo_CFLAGS_ADD=-DXNU_NATIVE_MOBILE_DISPLAY=$NATIVE_MOBILE_DISPLAY -DXNU_NATIVE_LEGACY_DISPLAY=$NATIVE_LEGACY_DISPLAY")
-MOBILE_DISPLAY_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.native-mobile-display-mode
+MOBILE_DISPLAY_STAMP=$XNU_OBJ_DIR/.native-mobile-display-mode
 if [ "$(cat "$MOBILE_DISPLAY_STAMP" 2>/dev/null || echo 0)" != "$NATIVE_MOBILE_DISPLAY:$NATIVE_LEGACY_DISPLAY" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOUserClient.cpo"
+  rm -f "$XNU_OBJ_DIR/iokit/DEVELOPMENT/IOUserClient.cpo"
   printf '%s\n' "$NATIVE_MOBILE_DISPLAY:$NATIVE_LEGACY_DISPLAY" > "$MOBILE_DISPLAY_STAMP"
 fi
-OWNER_ROOT_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.owner-root-probe-mode
+OWNER_ROOT_STAMP=$XNU_OBJ_DIR/.owner-root-probe-mode
 if [ "$(cat "$OWNER_ROOT_STAMP" 2>/dev/null || echo 0:0:0:0:0:0)" != "$OWNER_ROOT_PROBE:$OWNER_ROOT_AUDIT:$OWNER_ROOT_TRUST:$ADRENO_FIRMWARE_PROBE:$ADRENO_PM4_PROBE:$SMMU4K_PROBE:$CONSTANT_UPLOADS_PROBE:$NATIVE_LEGACY_DISPLAY:$NATIVE_OFFLINE_GPU" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o"
+  rm -f "$XNU_OBJ_DIR/bsd/DEVELOPMENT/bsd_init.o"
   printf '%s\n' "$OWNER_ROOT_PROBE:$OWNER_ROOT_AUDIT:$OWNER_ROOT_TRUST:$ADRENO_FIRMWARE_PROBE:$ADRENO_PM4_PROBE:$SMMU4K_PROBE:$CONSTANT_UPLOADS_PROBE:$NATIVE_LEGACY_DISPLAY:$NATIVE_OFFLINE_GPU" > "$OWNER_ROOT_STAMP"
 fi
 OWNER_CACHE_MOUNT=${XNU_OWNER_CACHE_MOUNT:-0}
@@ -449,10 +482,10 @@ if [ "$OWNER_BOOT_MANIFEST" = 1 ] && [ "$OWNER_CACHE_STARTUP" != 1 ]; then
   exit 1
 fi
 EXTRA_MAKE_ARGS+=("IOKitBSDInit.cpo_CFLAGS_ADD=-DXNU_OWNER_BOOT_MANIFEST=$OWNER_BOOT_MANIFEST")
-OWNER_MANIFEST_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.owner-boot-manifest-mode
+OWNER_MANIFEST_STAMP=$XNU_OBJ_DIR/.owner-boot-manifest-mode
 if [ "$(cat "$OWNER_MANIFEST_STAMP" 2>/dev/null || echo 0)" != "$OWNER_BOOT_MANIFEST" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOKitBSDInit.cpo"
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o"
+  rm -f "$XNU_OBJ_DIR/iokit/DEVELOPMENT/IOKitBSDInit.cpo"
+  rm -f "$XNU_OBJ_DIR/bsd/DEVELOPMENT/kern_exec.o"
   printf '%s\n' "$OWNER_BOOT_MANIFEST" > "$OWNER_MANIFEST_STAMP"
 fi
 OWNER_DATA_MOUNT=${XNU_OWNER_DATA_MOUNT:-0}
@@ -503,9 +536,9 @@ path.parent.mkdir(parents=True, exist_ok=True)
 if not path.exists() or path.read_text() != text:
     path.write_text(text)
 PY_DATA_UUID
-OWNER_DATA_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.owner-data-mount-mode
+OWNER_DATA_STAMP=$XNU_OBJ_DIR/.owner-data-mount-mode
 if [ "$(cat "$OWNER_DATA_STAMP" 2>/dev/null || echo 0)" != "$OWNER_DATA_MOUNT:$NATIVE_RAM_BLOCK:${XNU_OWNER_CACHE_VOLUME_UUID:-}:${XNU_OWNER_ROOT_VOLUME_UUID:-}:${XNU_OWNER_APP_VOLUME_UUID:-}" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o"
+  rm -f "$XNU_OBJ_DIR/bsd/DEVELOPMENT/kern_exec.o"
   printf '%s\n' "$OWNER_DATA_MOUNT:$NATIVE_RAM_BLOCK:${XNU_OWNER_CACHE_VOLUME_UUID:-}:${XNU_OWNER_ROOT_VOLUME_UUID:-}:${XNU_OWNER_APP_VOLUME_UUID:-}" > "$OWNER_DATA_STAMP"
 fi
 OWNER_CRYPTEX_FILES=${XNU_OWNER_CRYPTEX_FILES:-0}
@@ -517,9 +550,9 @@ if [ "$OWNER_CRYPTEX_FILES" = 1 ] && [ "$OWNER_CACHE_STARTUP" != 1 ]; then
   echo 'Owner Cryptex file lookup requires authenticated mounted SystemOS startup' >&2
   exit 1
 fi
-OWNER_CRYPTEX_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.owner-cryptex-files-mode
+OWNER_CRYPTEX_STAMP=$XNU_OBJ_DIR/.owner-cryptex-files-mode
 if [ "$(cat "$OWNER_CRYPTEX_STAMP" 2>/dev/null || echo 0)" != "$OWNER_CRYPTEX_FILES" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o"
+  rm -f "$XNU_OBJ_DIR/bsd/DEVELOPMENT/kern_exec.o"
   printf '%s\n' "$OWNER_CRYPTEX_FILES" > "$OWNER_CRYPTEX_STAMP"
 fi
 OWNER_UNION_SYSTEMOS=${XNU_OWNER_UNION_SYSTEMOS:-0}
@@ -531,9 +564,9 @@ if [ "$OWNER_UNION_SYSTEMOS" = 1 ] && { [ "$OWNER_CACHE_STARTUP" != 1 ] || [ "$O
   echo 'Owner union composition requires authenticated startup and no fallback-path experiment' >&2
   exit 1
 fi
-OWNER_UNION_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.owner-union-systemos-mode
+OWNER_UNION_STAMP=$XNU_OBJ_DIR/.owner-union-systemos-mode
 if [ "$(cat "$OWNER_UNION_STAMP" 2>/dev/null || echo 0)" != "$OWNER_UNION_SYSTEMOS" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o"
+  rm -f "$XNU_OBJ_DIR/bsd/DEVELOPMENT/kern_exec.o"
   printf '%s\n' "$OWNER_UNION_SYSTEMOS" > "$OWNER_UNION_STAMP"
 fi
 NATIVE_AIR_INIT=${XNU_NATIVE_AIR_INIT:-0}
@@ -545,15 +578,15 @@ if [ "$NATIVE_AIR_INIT" = 1 ] && { [ "$OWNER_CACHE_MOUNT" != 1 ] || [ "$OWNER_DA
   echo 'Offline AIR init requires the actual owner root, SystemOS and scratch Data path' >&2
   exit 1
 fi
-NATIVE_AIR_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.native-air-init-mode
+NATIVE_AIR_STAMP=$XNU_OBJ_DIR/.native-air-init-mode
 if [ "$(cat "$NATIVE_AIR_STAMP" 2>/dev/null || echo 0)" != "$NATIVE_AIR_INIT" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o"
+  rm -f "$XNU_OBJ_DIR/bsd/DEVELOPMENT/kern_exec.o"
   printf '%s\n' "$NATIVE_AIR_INIT" > "$NATIVE_AIR_STAMP"
 fi
 EXTRA_MAKE_ARGS+=("kern_exec.o_CFLAGS_ADD=-DXNU_NATIVE_AIR_INIT=$NATIVE_AIR_INIT -DXNU_OWNER_CACHE_MOUNT=$OWNER_CACHE_MOUNT -DXNU_OWNER_CACHE_STARTUP=$OWNER_CACHE_STARTUP -DXNU_OWNER_BOOT_MANIFEST=$OWNER_BOOT_MANIFEST -DXNU_OWNER_DATA_MOUNT=$OWNER_DATA_MOUNT -DXNU_NATIVE_RAM_BLOCK=$NATIVE_RAM_BLOCK -DXNU_OWNER_CRYPTEX_FILES=$OWNER_CRYPTEX_FILES -DXNU_OWNER_UNION_SYSTEMOS=$OWNER_UNION_SYSTEMOS -include $OWNER_DATA_HEADER")
-OWNER_CACHE_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.owner-cache-mount-mode
+OWNER_CACHE_STAMP=$XNU_OBJ_DIR/.owner-cache-mount-mode
 if [ "$(cat "$OWNER_CACHE_STAMP" 2>/dev/null || echo 0:0)" != "$OWNER_CACHE_MOUNT:$OWNER_CACHE_STARTUP" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o"
+  rm -f "$XNU_OBJ_DIR/bsd/DEVELOPMENT/kern_exec.o"
   printf '%s\n' "$OWNER_CACHE_MOUNT:$OWNER_CACHE_STARTUP" > "$OWNER_CACHE_STAMP"
 fi
 OWNER_CACHE_CARRIER=${XNU_OWNER_CACHE_CARRIER:-0}
@@ -574,9 +607,9 @@ if grep -q FORCE_UNSAFE_TYPES .cache/xnu-work/bsd/conf/Makefile.template; then
   VM_UNIX_TYPES=-DVM_UNSAFE_TYPES
 fi
 EXTRA_MAKE_ARGS+=("vm_unix.o_CFLAGS_ADD=$VM_UNIX_TYPES -DXNU_OWNER_CACHE_CARRIER=$OWNER_CACHE_CARRIER -DXNU_OWNER_CACHE_CARRIER_WRONG_UUID=$OWNER_CACHE_CARRIER_WRONG_UUID")
-OWNER_CARRIER_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.owner-cache-carrier-mode
+OWNER_CARRIER_STAMP=$XNU_OBJ_DIR/.owner-cache-carrier-mode
 if [ "$(cat "$OWNER_CARRIER_STAMP" 2>/dev/null || echo 0:0)" != "$OWNER_CACHE_CARRIER:$OWNER_CACHE_CARRIER_WRONG_UUID" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/vm_unix.o"
+  rm -f "$XNU_OBJ_DIR/bsd/DEVELOPMENT/vm_unix.o"
   printf '%s\n' "$OWNER_CACHE_CARRIER:$OWNER_CACHE_CARRIER_WRONG_UUID" > "$OWNER_CARRIER_STAMP"
 fi
 DT_PANIC_REGION=${XNU_DT_PANIC_REGION:-0}
@@ -585,9 +618,9 @@ if [ "$DT_PANIC_REGION" != 0 ] && [ "$DT_PANIC_REGION" != 1 ]; then
   exit 1
 fi
 EXTRA_MAKE_ARGS+=("pe_init.o_CFLAGS_ADD=-DXNU_DT_PANIC_REGION=$DT_PANIC_REGION")
-DT_PANIC_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.dt-panic-region-mode
+DT_PANIC_STAMP=$XNU_OBJ_DIR/.dt-panic-region-mode
 if [ "$(cat "$DT_PANIC_STAMP" 2>/dev/null || echo 0)" != "$DT_PANIC_REGION" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/pexpert/DEVELOPMENT/pe_init.o"
+  rm -f "$XNU_OBJ_DIR/pexpert/DEVELOPMENT/pe_init.o"
   printf '%s\n' "$DT_PANIC_REGION" > "$DT_PANIC_STAMP"
 fi
 ZONE_PGZ_PROBE=${XNU_ZONE_PGZ_ALIGNMENT_PROBE:-0}
@@ -596,9 +629,9 @@ if [ "$ZONE_PGZ_PROBE" != 0 ] && [ "$ZONE_PGZ_PROBE" != 1 ]; then
   exit 1
 fi
 EXTRA_MAKE_ARGS+=("zalloc.o_CFLAGS_ADD=-DXNU_ZONE_PGZ_ALIGNMENT_PROBE=$ZONE_PGZ_PROBE")
-ZONE_PGZ_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.zone-pgz-probe-mode
+ZONE_PGZ_STAMP=$XNU_OBJ_DIR/.zone-pgz-probe-mode
 if [ "$(cat "$ZONE_PGZ_STAMP" 2>/dev/null || echo 0)" != "$ZONE_PGZ_PROBE" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/zalloc.o"
+  rm -f "$XNU_OBJ_DIR/osfmk/DEVELOPMENT/zalloc.o"
   printf '%s\n' "$ZONE_PGZ_PROBE" > "$ZONE_PGZ_STAMP"
 fi
 NATIVE_ARCH_TIMER=${XNU_NATIVE_ARCH_TIMER:-${XNU_ARMCPU:-0}}
@@ -611,9 +644,9 @@ if [ "$NATIVE_ARCH_TIMER" = 1 ] && [ "${XNU_ARMCPU:-0}" != 1 ]; then
   exit 1
 fi
 EXTRA_MAKE_ARGS+=("start.o_SFLAGS_ADD=-DXNU_NATIVE_ARCH_TIMER=$NATIVE_ARCH_TIMER")
-NATIVE_TIMER_STAMP=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.native-arch-timer-mode
+NATIVE_TIMER_STAMP=$XNU_OBJ_DIR/.native-arch-timer-mode
 if [ "$(cat "$NATIVE_TIMER_STAMP" 2>/dev/null || echo 0)" != "$NATIVE_ARCH_TIMER" ]; then
-  rm -f "$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/start.o"
+  rm -f "$XNU_OBJ_DIR/osfmk/DEVELOPMENT/start.o"
   printf '%s\n' "$NATIVE_ARCH_TIMER" > "$NATIVE_TIMER_STAMP"
 fi
 NATIVE_PAN=${XNU_NATIVE_PAN:-0}
@@ -631,7 +664,7 @@ else
   EXTRA_MAKE_ARGS+=("pcb.o_CFLAGS_ADD=")
   EXTRA_MAKE_ARGS+=("platform_tests.o_CFLAGS_ADD=")
 fi
-if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ]; then
+if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$CRYPTO_BOOTSTRAP_MODE" = source ]; then
   EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_SOURCE_CORECRYPTO14=1"
 fi
 if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$BOOTSTRAP" = 0 ]; then
@@ -771,7 +804,7 @@ PY_GPU_BROKER
 import json
 from pathlib import Path
 import sys
-import hashlib
+import hashlib, os
 records = [json.loads(Path(p).with_name('bindings.json').read_text()) for p in sys.argv[1:]]
 for archive, record in zip(sys.argv[1:], records):
     path = Path(archive)
@@ -822,6 +855,11 @@ PY_BINDINGS
     KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $ROOT/build/boot-progress/libBootProgress.a"
   fi
   KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES ${XNU_EXTRA_LD_ARCHIVES:-}"
+  # Extra linker flags remain opaque; the caller supplies their archive paths.
+  if [ -n "${XNU_EXTRA_LD_ARCHIVE_DEPENDENCIES:-}" ]; then
+    KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $XNU_EXTRA_LD_ARCHIVE_DEPENDENCIES"
+  fi
+
   EXTRA_MAKE_ARGS+=("LD_KERNEL_ARCHIVES=$KERNEL_EXTRA_ARCHIVES")
   EXTRA_MAKE_ARGS+=("XNU_EXTERNAL_KERNEL_ARCHIVES=$KERNEL_ARCHIVE_DEPENDENCIES")
 fi
@@ -837,10 +875,10 @@ python3 - "${XNU_NATIVE_AES:-0}" "${XNU_NATIVE_AES_ARCHIVE:-$ROOT/build/software
   "$NATIVE_OFFLINE_GPU" "$ROOT/build/native-offline-gpu/libNativeOfflineGPU.late.a" \
   "$SHENG_PMGR" "$ROOT/build/sheng-platform-power/libShengPlatformPower.a" \
   "${XNU_NATIVE_ADRENO:-0}" "$ROOT/build/adreno740/libAdreno740.a" <<'PY'
-import hashlib
+import hashlib, os
 from pathlib import Path
 import sys
-directory = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837')
+directory = Path('build/xnu/ios-obj') / os.environ['XNU_OBJECT_CONFIG']
 stamp = directory / '.native-aes-link-input'
 
 
@@ -856,7 +894,7 @@ identity = '|'.join(mode + ':' + state(mode, archive) for mode, archive in zip(s
 if not stamp.exists() or stamp.read_text() != identity:
     # Make does not track selection of an older alternative external archive.
     # Rebuild the conditional personality and relink when this input changes.
-    for relative in ('mach.development.bcm2837.unstripped',
+    for relative in (os.environ['XNU_KERNEL_BASENAME'] + '.unstripped',
                      'iokit/DEVELOPMENT/KernelConfigTables.cpo'):
         (directory / relative).unlink(missing_ok=True)
     directory.mkdir(parents=True, exist_ok=True)
@@ -875,22 +913,28 @@ if [ "$(uname -s)" = Linux ] && [ ! -x .cache/xnu-work/SETUP/config/config ]; th
   fi
   echo "=== make setup（编译 SETUP/config 宿主工具）==="
   make -C .cache/xnu-work setup SDKROOT=macosx ARCH_CONFIGS=ARM64 \
-    MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
+    MACHINE_CONFIGS="$XNU_MACHINE_CONFIG" KERNEL_CONFIGS=DEVELOPMENT \
     RC_DARWIN_KERNEL_VERSION="$XNU_DARWIN" RC_ProjectSourceVersion="$XNU_VERSION" \
     MAKEJOBS=-j"${JOBS:-4}" OBJROOT="$ROOT/build/xnu/obj" SYMROOT="$ROOT/build/xnu/sym" \
     DSTROOT="$KERNEL_SDKROOT" ${XNU_HOST_MAKE_ARGS[@]+"${XNU_HOST_MAKE_ARGS[@]}"}
 fi
 make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iphoneos}" ARCH_CONFIGS=ARM64 \
-  MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
+  MACHINE_CONFIGS="$XNU_MACHINE_CONFIG" KERNEL_CONFIGS=DEVELOPMENT \
   ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG="$XNU_ARCH_STRING" LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \
   ARM64_LINK_ADDR=0xfffffff007004000 ARM64_PLKSEG_ADDR=0xfffffff004004000 \
   DEPLOYMENT_TARGET_FLAGS="-miphoneos-version-min=$IOS_VERSION $XNU_TARGET_DEFINE" \
   DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,$IOS_VERSION" \
   RC_DARWIN_KERNEL_VERSION="$XNU_DARWIN" RC_ProjectSourceVersion="$XNU_VERSION" \
   BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \
-  CFLAGS_EXTRA="$EXTRA_CFLAGS" "${EXTRA_MAKE_ARGS[@]}" ${XNU_HOST_MAKE_ARGS[@]+"${XNU_HOST_MAKE_ARGS[@]}"} \
+  RC_NONARCH_CFLAGS="$EXTRA_CFLAGS" "${EXTRA_MAKE_ARGS[@]}" ${XNU_HOST_MAKE_ARGS[@]+"${XNU_HOST_MAKE_ARGS[@]}"} \
   OBJROOT="$ROOT/build/xnu/ios-obj" SYMROOT="$ROOT/build/xnu/ios-sym" DSTROOT="$ROOT/build/xnu/ios-dst"
 if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$CRYPTO_BOOTSTRAP_MODE" = source ]; then
   python3 scripts/seal-source-crypto-kernel.py \
-    build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped
+    "$XNU_OBJ_DIR/$XNU_KERNEL_BASENAME.unstripped"
+  # make creates the no-CTF copy before this post-link seal. The native/prelink
+  # profile consumes that copy, so it needs its own final-text integrity field.
+  source_crypto_noctf="$XNU_OBJ_DIR/$XNU_KERNEL_BASENAME.unstripped.noctf"
+  if [ -f "$source_crypto_noctf" ]; then
+    python3 scripts/seal-source-crypto-kernel.py "$source_crypto_noctf"
+  fi
 fi

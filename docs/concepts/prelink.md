@@ -63,6 +63,15 @@ The report is written next to the output. It also records the component list, th
 
 `early_security_init` selects an original security extension and an address in its executable segment. The prelink slides the address and records it for the kernel's early security path. The selected component must carry `AppleSecurityExtension = true` in the prelink metadata.
 
+A native-only bring-up image built with `--skip-prelink` has no original
+Image4 or AMFI provider unless an independent qualified implementation supplies
+those interfaces. Keep `XNU_TRUST_CACHE_RUNTIME` disabled in that board stage
+when the providers are absent. This selects the existing native startup branch;
+it does not implement or qualify signed-userland trust enforcement. Preserve
+the trust-cache runtime and its interface/version checks. Restore the startup
+path only after the real provider dependencies and initialization order are
+qualified. Source crypto POST and registration remain separate requirements.
+
 ## Kernelcache pin
 
 A board can pin the kernelcache:

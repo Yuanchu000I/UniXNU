@@ -135,15 +135,15 @@ def git_checkout(directory, url, ref):
     run(['git', 'init', '-q', directory])
     # G0245D: 网络偶发 TLS 中断（GnuTLS recv error -110）会让单次 fetch 失败；加重试避免整段崩掉。
     last = None
-    for attempt in range(3):
+    for attempt in range(8):
         try:
             run(['git', '-C', directory, 'fetch', '-q', '--depth', '1', url, ref])
             break
         except subprocess.CalledProcessError as e:
             last = e
-            if attempt < 2:
-                wait = 5 * (attempt + 1)
-                print(f"  git fetch 失败（第 {attempt+1}/3 次），{wait}s 后重试…", flush=True)
+            if attempt < 7:
+                wait = 10 * (attempt + 1)
+                print(f"  git fetch 失败（第 {attempt+1}/8 次），{wait}s 后重试…", flush=True)
                 time.sleep(wait)
             else:
                 raise

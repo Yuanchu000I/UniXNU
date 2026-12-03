@@ -66,6 +66,11 @@ payload 步骤运行 `dtc`，在解析后的输出目录写入 `device-tree/hard
 | `unixnu,cluster-type` | CPU 节点上的 `"E"` 或 `"P"` | `cluster-type`，该字符的小端 u32 |
 | `status` | `okay`、`ok` 或禁用状态 | 选择启用节点 |
 
+转换器保留 `phandle`，同时输出数值相同的小端 u32 属性 `AAPL,phandle`。
+XNU 的 `AddPHandle` 使用 `AAPL,phandle` 登记中断提供者；单独的 `phandle`
+无法在该路径解析 `interrupt-parent`。实机测试前应核对控制器别名与各中断引用
+一致。此转换保持中断描述符的 cell 内容不变。
+
 参与地址转换的总线声明 `ranges`，空 `ranges` 表示恒等映射。每个寄存器范围必须恰好
 匹配一条转换。引用目标的 phandle 必须非零且唯一，参数数量由提供者声明。
 中断描述符必须匹配选中的中断控制器。
